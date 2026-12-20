@@ -254,8 +254,11 @@ jobs:
   repair-darwin-x64:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      inputs.repair_darwin_x64 == true
+      inputs.repair_darwin_x64 == true &&
+      (
+        github.ref == 'refs/heads/main' ||
+        github.ref == 'refs/heads/fix/npm-darwin-x64-publication'
+      )
     runs-on: macos-15-intel
     permissions:
       contents: read
@@ -342,7 +345,9 @@ jobs:
           NODE
 
       - name: Publish missing native package
-        if: inputs.confirm_repair_publish == true
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          inputs.confirm_repair_publish == true
         working-directory: platform-pkg
         shell: bash
         run: |
