@@ -286,6 +286,11 @@ jobs:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
+      - name: Ensure OIDC-compatible npm
+        run: |
+          npm install --global npm@11
+          npm --version
+
       - name: Install napi-rs CLI
         run: npm install -g @napi-rs/cli
 
@@ -366,25 +371,24 @@ jobs:
         run: |
           set -euo pipefail
 
-          REGISTRY="https://registry.npmjs.org/"
+          URL="https://registry.npmjs.org/@toaq-oss%2fomni-mdx-darwin-x64/1.1.0"
 
           HTTP_CODE=$(curl --silent --show-error \
-            --output /tmp/omni-registry-response.json \
+            --output /tmp/omni-version-response.json \
             --write-out '%{http_code}' \
             --retry 3 \
-            "$REGISTRY@toaq-oss%2fomni-mdx-darwin-x64")
+            "$URL")
 
           case "$HTTP_CODE" in
             404)
-              echo "Package absent; publication autorisée."
+              echo "Version 1.1.0 absente : publication autorisée."
               ;;
             200)
-              echo "Package déjà présent ou nom réservé."
-              echo "Vérification manuelle nécessaire."
+              echo "Version 1.1.0 déjà publiée : arrêt."
               exit 1
               ;;
             *)
-              echo "Réponse npm inattendue : $HTTP_CODE"
+              echo "Erreur registre npm : HTTP $HTTP_CODE"
               exit 1
               ;;
           esac
