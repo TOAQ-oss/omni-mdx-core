@@ -19,6 +19,16 @@ on:
         required: false
         default: false
         type: boolean
+      repair_darwin_x64:
+        description: "Repair missing Darwin x64 native package 1.1.0"
+        required: false
+        default: false
+        type: boolean
+      confirm_repair_publish:
+        description: "Publish after validation (irreversible)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -26,6 +36,7 @@ permissions:
 
 jobs:
   prepare:
+    if: ${{ inputs.repair_darwin_x64 != true }}
     runs-on: ubuntu-latest
     outputs:
       is_canary: ${{ github.event_name == 'push' }}
@@ -128,7 +139,11 @@ jobs:
         shell: bash
         run: |
           PKG_NAME="@toaq-oss/omni-mdx-${{ matrix.name }}"
-          NODE_FILE=$(ls core-parser/omni-mdx-core.*.node | head -1)
+          NODE_FILE="core-parser/omni-mdx-core.${{ matrix.name }}.node"
+          test -f "$NODE_FILE" || {
+            echo "Missing native binary: $NODE_FILE"
+            exit 1
+          }
           mkdir -p platform-pkg
           cp "$NODE_FILE" "platform-pkg/omni-mdx-core.${{ matrix.name }}.node"
 
@@ -235,3 +250,125 @@ jobs:
             packages/mdx-next/native/*.node
           draft: true
           generate_release_notes: true
+
+  repair-darwin-x64:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.repair_darwin_x64 == true
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout verified historical source
+        uses: actions/checkout@v4
+        with:
+          ref: a1f62d236428d19a73f8bed6187ebd040f76a411
+          persist-credentials: false
+
+      - name: Verify source revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "a1f62d236428d19a73f8bed6187ebd040f76a411"
+          test "$(node -p "require('./core-parser/package.json').version")" = "1.1.0"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install napi-rs CLI
+        run: npm install -g @napi-rs/cli
+
+      - name: Build Darwin x64
+        working-directory: core-parser
+        run: |
+          napi build --platform --release --features node --target x86_64-apple-darwin --no-js
+
+      - name: Create native subpackage
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          binary="core-parser/omni-mdx-core.darwin-x64.node"
+          test -f "$binary"
+
+          file "$binary"
+          test "$(lipo -archs "$binary")" = "x86_64"
+
+          mkdir -p platform-pkg
+          cp "$binary" platform-pkg/
+
+          cat > platform-pkg/package.json <<'EOF'
+          {
+            "name": "@toaq-oss/omni-mdx-darwin-x64",
+            "version": "1.1.0",
+            "main": "omni-mdx-core.darwin-x64.node",
+            "os": ["darwin"],
+            "cpu": ["x64"],
+            "publishConfig": {
+              "access": "public"
+            },
+            "repository": {
+              "type": "git",
+              "url": "git+https://github.com/TOAQ-oss/omni-mdx-core.git"
+            }
+          }
+          EOF
+
+          cd platform-pkg
+          npm pack --dry-run --json
+
+      - name: Smoke test native addon
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          node - <<'NODE'
+          const addon = require('./platform-pkg/omni-mdx-core.darwin-x64.node');
+
+          if (!addon || Object.keys(addon).length === 0) {
+            throw new Error('Native addon has no exported API');
+          }
+
+          console.log('Darwin x64 native addon loaded successfully');
+          console.log('Exports:', Object.keys(addon));
+          NODE
+
+      - name: Publish missing native package
+        if: inputs.confirm_repair_publish == true
+        working-directory: platform-pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REGISTRY="https://registry.npmjs.org/"
+
+          HTTP_CODE=$(curl --silent --show-error \
+            --output /tmp/omni-registry-response.json \
+            --write-out '%{http_code}' \
+            --retry 3 \
+            "$REGISTRY@toaq-oss%2fomni-mdx-darwin-x64")
+
+          case "$HTTP_CODE" in
+            404)
+              echo "Package absent; publication autorisée."
+              ;;
+            200)
+              echo "Package déjà présent ou nom réservé."
+              echo "Vérification manuelle nécessaire."
+              exit 1
+              ;;
+            *)
+              echo "Réponse npm inattendue : $HTTP_CODE"
+              exit 1
+              ;;
+          esac
+
+          npm publish --access public --provenance
