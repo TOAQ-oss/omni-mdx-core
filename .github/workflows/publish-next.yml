@@ -344,6 +344,19 @@ jobs:
           console.log('Exports:', Object.keys(addon));
           NODE
 
+      - name: Pack verified Darwin x64 package
+        shell: bash
+        working-directory: platform-pkg
+        run: npm pack --pack-destination ../
+
+      - name: Upload verified package
+        uses: actions/upload-artifact@v4
+        with:
+          name: omni-mdx-darwin-x64-1.1.0
+          path: toaq-oss-omni-mdx-darwin-x64-1.1.0.tgz
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Publish missing native package
         if: >-
           github.ref == 'refs/heads/main' &&
