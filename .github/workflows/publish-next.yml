@@ -354,6 +354,7 @@ jobs:
   publish-native:
     needs: [prepare, validate-native-artifacts]
     if: |
+      false &&
       needs.prepare.outputs.build_core == 'true' &&
       needs.validate-native-artifacts.result == 'success' &&
       (
@@ -508,6 +509,7 @@ jobs:
         verify-registry,
       ]
     if: |
+      false &&
       always() && 
       needs.prepare.outputs.should_run == 'true' &&
       needs.build-wasm.result == 'success' &&
