@@ -22,6 +22,11 @@ permissions:
   contents: write
   id-token: write
 
+
+concurrency:
+  group: omni-mdx-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   prepare:
     runs-on: ubuntu-latest
@@ -89,13 +94,38 @@ jobs:
           echo "wrapper=$WRAPPER_VERSION" >> "$GITHUB_OUTPUT"
           echo "native=$NATIVE_VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Reject already published wrapper version
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          WRAPPER_VERSION: ${{ steps.version.outputs.wrapper }}
+        run: |
+          set -euo pipefail
+
+          url="https://registry.npmjs.org/@toaq-oss%2fomni-mdx/${WRAPPER_VERSION}"
+
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --retry 3 "$url")
+
+          case "$status" in
+            404)
+              echo "Wrapper version available for publication."
+              ;;
+            200)
+              echo "ERROR: Wrapper version already published."
+              exit 1
+              ;;
+            *)
+              echo "ERROR: npm registry returned HTTP $status"
+              exit 1
+              ;;
+          esac
+
       - name: Check existing native packages
         id: registry
         if: github.event_name == 'workflow_dispatch'
         env:
           NATIVE_VERSION: ${{ steps.version.outputs.native }}
         run: node scripts/check-native-registry.mjs
-
 
       - name: Determine native build plan
         id: plan
@@ -223,7 +253,7 @@ jobs:
       - name: Upload .node artifact
         uses: actions/upload-artifact@v4
         with:
-          name: native-${{ matrix.name }}
+          name: native-binary-${{ matrix.name }}
           path: core-parser/omni-mdx-core.*.node
           retention-days: 1
 
@@ -321,13 +351,167 @@ jobs:
 
           echo "Native release gate: PASS (4/4)"
 
+  publish-native:
+    needs: [prepare, validate-native-artifacts]
+    if: |
+      needs.prepare.outputs.build_core == 'true' &&
+      needs.validate-native-artifacts.result == 'success' &&
+      (
+        (github.event_name == 'push' &&
+         github.ref == 'refs/heads/canary') ||
+        (github.event_name == 'workflow_dispatch' &&
+         github.ref == 'refs/heads/main')
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - darwin-arm64
+          - darwin-x64
+          - linux-x64-gnu
+          - win32-x64-msvc
+
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install npm with OIDC support
+        run: npm install --global npm@11
+
+      - name: Download verified native package
+        uses: actions/download-artifact@v4
+        with:
+          name: native-package-${{ matrix.platform }}
+          path: native-package/
+
+      - name: Publish native package
+        shell: bash
+        env:
+          NATIVE_VERSION: ${{ needs.prepare.outputs.native_version }}
+          PLATFORM: ${{ matrix.platform }}
+          IS_CANARY: ${{ needs.prepare.outputs.is_canary }}
+        run: |
+          set -euo pipefail
+
+          archive="native-package/toaq-oss-omni-mdx-${PLATFORM}-${NATIVE_VERSION}.tgz"
+          test -s "$archive"
+
+          package="@toaq-oss/omni-mdx-${PLATFORM}"
+          url=$(node -p '"https://registry.npmjs.org/" + encodeURIComponent(process.argv[1]) + "/" + encodeURIComponent(process.argv[2])' "$package" "$NATIVE_VERSION")
+
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --retry 3 "$url")
+
+          case "$status" in
+            404)
+              echo "New native version: $package@$NATIVE_VERSION"
+              ;;
+            200)
+              echo "ERROR: Native version already published: $package@$NATIVE_VERSION"
+              exit 1
+              ;;
+            *)
+              echo "ERROR: npm registry HTTP $status"
+              exit 1
+              ;;
+          esac
+
+          if [ "$IS_CANARY" = "true" ]; then
+            npm publish "./$archive" --access public --tag canary --provenance
+          else
+            npm publish "./$archive" --access public --provenance
+          fi
+
+  verify-registry:
+    needs:
+      - prepare
+      - build-wasm
+      - validate-native-artifacts
+      - publish-native
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.should_run == 'true' &&
+      needs.build-wasm.result == 'success' &&
+      (
+        (github.event_name == 'push' &&
+         github.ref == 'refs/heads/canary') ||
+        (github.event_name == 'workflow_dispatch' &&
+         github.ref == 'refs/heads/main')
+      ) &&
+      (
+        (
+          needs.prepare.outputs.build_core == 'true' &&
+          needs.validate-native-artifacts.result == 'success' &&
+          needs.publish-native.result == 'success'
+        ) ||
+        (
+          needs.prepare.outputs.build_core == 'false' &&
+          needs.validate-native-artifacts.result == 'skipped' &&
+          needs.publish-native.result == 'skipped'
+        )
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify all native packages on npm
+        shell: bash
+        env:
+          NATIVE_VERSION: ${{ needs.prepare.outputs.native_version }}
+        run: |
+          set -euo pipefail
+
+          for attempt in 1 2 3 4 5 6; do
+            echo "Registry verification attempt ${attempt}/6"
+
+            if output=$(node scripts/check-native-registry.mjs); then
+              echo "$output"
+
+              if grep -Fqx                 "Native registry status: reuse (4/4)"                 <<< "$output"; then
+                echo "Native registry verification: PASS"
+                exit 0
+              fi
+            else
+              echo "Registry verification failed."
+            fi
+
+            if [ "$attempt" -lt 6 ]; then
+              sleep 10
+            fi
+          done
+
+          echo "Native registry verification: FAIL"
+          exit 1
+
   publish:
-    needs: [prepare, build-native, build-wasm, validate-native-artifacts]
+    needs:
+      [
+        prepare,
+        build-native,
+        build-wasm,
+        validate-native-artifacts,
+        publish-native,
+        verify-registry,
+      ]
     if: |
       always() && 
       needs.prepare.outputs.should_run == 'true' &&
       needs.build-wasm.result == 'success' &&
-      needs.validate-native-artifacts.result == 'success' &&
+      needs.verify-registry.result == 'success' &&
       (
         (github.event_name == 'push' && github.ref == 'refs/heads/canary') ||
         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
@@ -351,16 +535,55 @@ jobs:
         if: needs.build-native.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          pattern: native-*
+          pattern: native-binary-*
           path: packages/mdx-next/native/
           merge-multiple: true
 
       - name: Finalize version and Publish
-        working-directory: packages/mdx-next
+        env:
+          WRAPPER_VERSION: ${{ needs.prepare.outputs.wrapper_version }}
+          NATIVE_VERSION: ${{ needs.prepare.outputs.native_version }}
+          IS_CANARY: ${{ needs.prepare.outputs.is_canary }}
         run: |
-          npm --no-git-tag-version version ${{ needs.prepare.outputs.wrapper_version }} --allow-same-version
+          set -euo pipefail
+
+          node scripts/prepare-wrapper-release.mjs
+
+          cd packages/mdx-next
           npm install --ignore-scripts
           npm run build
+
+          # Check the final wrapper manifest.
+          node -e "
+            const p = require('./package.json');
+            const platforms = [
+              'darwin-arm64',
+              'darwin-x64',
+              'linux-x64-gnu',
+              'win32-x64-msvc'
+            ];
+            if (p.version !== process.env.WRAPPER_VERSION) {
+              throw new Error('Wrapper version mismatch');
+            }
+            for (const platform of platforms) {
+              const name = '@toaq-oss/omni-mdx-' + platform;
+              if (p.optionalDependencies?.[name] !== process.env.NATIVE_VERSION) {
+                throw new Error('Native dependency mismatch: ' + name);
+              }
+            }
+            console.log('Final wrapper manifest: PASS');
+          "
+
+          # Refuse to publish an existing version.
+          url=$(node -p '"https://registry.npmjs.org/" + encodeURIComponent("@toaq-oss/omni-mdx") + "/" + encodeURIComponent(process.env.WRAPPER_VERSION)')
+
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --retry 3 "$url")
+
+          case "$status" in
+            404) echo "Wrapper version available for publication." ;;
+            200) echo "ERROR: Wrapper version already published."; exit 1 ;;
+            *) echo "ERROR: npm registry HTTP $status"; exit 1 ;;
+          esac
 
           if [ "${{ needs.prepare.outputs.is_canary }}" == "true" ]; then
             npm publish --access public --tag canary --provenance
