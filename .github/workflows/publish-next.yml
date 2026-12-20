@@ -7,25 +7,13 @@ on:
     paths:
       - "core-parser/**"
       - "packages/mdx-next/**"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
-      skip_version_check:
-        description: "Bypass version check and publish immediately"
-        required: false
-        default: false
-        type: boolean
       force_core:
         description: "Force rebuild of Native Core & WASM binaries"
-        required: false
-        default: false
-        type: boolean
-      repair_darwin_x64:
-        description: "Repair missing Darwin x64 native package 1.1.0"
-        required: false
-        default: false
-        type: boolean
-      confirm_repair_publish:
-        description: "Publish after validation (irreversible)"
         required: false
         default: false
         type: boolean
@@ -36,62 +24,108 @@ permissions:
 
 jobs:
   prepare:
-    if: ${{ inputs.repair_darwin_x64 != true }}
     runs-on: ubuntu-latest
     outputs:
       is_canary: ${{ github.event_name == 'push' }}
       should_run: ${{ steps.check.outputs.should_run }}
-      build_core: ${{ steps.check.outputs.build_core }}
-      version: ${{ steps.version.outputs.val }}
+      build_core: ${{ steps.plan.outputs.build_core }}
+      wrapper_version: ${{ steps.version.outputs.wrapper }}
+      native_version: ${{ steps.version.outputs.native }}
+      native_registry_status: ${{ steps.registry.outputs.native_registry_status }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
 
+      - name: Validate native version contract
+        run: node scripts/validate-native-versions.mjs
+
       - name: Determine Version and Run Logic
         id: check
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_CORE: ${{ inputs.force_core }}
         run: |
-          # Par défaut, on ne build pas
+          set -euo pipefail
+
           SHOULD_RUN="false"
           BUILD_CORE="false"
 
-          if [ "${{ github.event_name }}" == "push" ]; then
-            # Mode Canary : Toujours exécuter
+          if [ "$EVENT_NAME" = "pull_request" ]; then
             SHOULD_RUN="true"
             BUILD_CORE="true"
-          else
-            # Mode Stable : Vérification manuelle
-            if [ "${{ inputs.skip_version_check }}" == "true" ]; then
-              SHOULD_RUN="true"
-            else
-              CURRENT=$(jq -r '.version' packages/mdx-next/package.json)
-              PREVIOUS=$(git show HEAD~1:packages/mdx-next/package.json 2>/dev/null | jq -r '.version' || echo "none")
-              if [ "$CURRENT" != "$PREVIOUS" ]; then SHOULD_RUN="true"; fi
-            fi
 
-            if [ "${{ inputs.force_core }}" == "true" ]; then
+          elif [ "$EVENT_NAME" = "push" ]; then
+            SHOULD_RUN="true"
+            BUILD_CORE="true"
+
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SHOULD_RUN="true"
+
+            if [ "$FORCE_CORE" = "true" ]; then
               BUILD_CORE="true"
-            else
-              CORE_CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -c '^core-parser/' || true)
-              if [ "$CORE_CHANGED" -gt "0" ]; then BUILD_CORE="true"; fi
             fi
           fi
 
           echo "should_run=$SHOULD_RUN" >> "$GITHUB_OUTPUT"
           echo "build_core=$BUILD_CORE" >> "$GITHUB_OUTPUT"
 
-      - name: Compute Final Version String
+      - name: Compute release versions
         id: version
         shell: bash
         run: |
-          BASE_VER=$(jq -r '.version' packages/mdx-next/package.json)
+          set -euo pipefail
+
+          WRAPPER_VERSION=$(node -p "require('./packages/mdx-next/package.json').version")
+          NATIVE_VERSION=$(node -p "require('./core-parser/package.json').version")
+
           if [ "${{ github.event_name }}" == "push" ]; then
-            FINAL_VER="${BASE_VER}-canary.$(date +%s)"
-          else
-            FINAL_VER="$BASE_VER"
+            SUFFIX="canary.${{ github.run_id }}.${{ github.run_attempt }}"
+            WRAPPER_VERSION="${WRAPPER_VERSION}-${SUFFIX}"
+            NATIVE_VERSION="${NATIVE_VERSION}-${SUFFIX}"
           fi
-          echo "val=$FINAL_VER" >> "$GITHUB_OUTPUT"
+
+          echo "wrapper=$WRAPPER_VERSION" >> "$GITHUB_OUTPUT"
+          echo "native=$NATIVE_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Check existing native packages
+        id: registry
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          NATIVE_VERSION: ${{ steps.version.outputs.native }}
+        run: node scripts/check-native-registry.mjs
+
+
+      - name: Determine native build plan
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REGISTRY_STATUS: ${{ steps.registry.outputs.native_registry_status }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "pull_request" ] ||
+             [ "$EVENT_NAME" = "push" ]; then
+            BUILD_CORE="true"
+          else
+            case "$REGISTRY_STATUS" in
+              reuse)
+                BUILD_CORE="false"
+                ;;
+              build)
+                BUILD_CORE="true"
+                ;;
+              *)
+                echo "Unsafe native registry state: $REGISTRY_STATUS"
+                exit 1
+                ;;
+            esac
+          fi
+
+          echo "build_core=$BUILD_CORE" >> "$GITHUB_OUTPUT"
+          echo "Native build required: $BUILD_CORE"
 
   build-native:
     needs: prepare
@@ -129,13 +163,13 @@ jobs:
         shell: bash
         run: |
           cd core-parser
-          npm --no-git-tag-version version ${{ needs.prepare.outputs.version }} --allow-same-version
+          npm --no-git-tag-version version ${{ needs.prepare.outputs.native_version }} --allow-same-version
 
       - name: Build native addon
         working-directory: core-parser
         run: napi build --platform --release --features node --target ${{ matrix.target }} --no-js
 
-      - name: Create & Publish platform subpackage
+      - name: Create platform subpackage
         shell: bash
         run: |
           PKG_NAME="@toaq-oss/omni-mdx-${{ matrix.name }}"
@@ -150,7 +184,7 @@ jobs:
           cat > platform-pkg/package.json << PKGJSON
           {
             "name": "$PKG_NAME",
-            "version": "${{ needs.prepare.outputs.version }}",
+            "version": "${{ needs.prepare.outputs.native_version }}",
             "main": "omni-mdx-core.${{ matrix.name }}.node",
             "os": ["$(echo ${{ matrix.name }} | cut -d- -f1)"],
             "cpu": ["$(echo ${{ matrix.name }} | cut -d- -f2)"],
@@ -160,11 +194,31 @@ jobs:
           PKGJSON
 
           cd platform-pkg
-          if [ "${{ needs.prepare.outputs.is_canary }}" == "true" ]; then
-            npm publish --tag canary --provenance
-          else
-            npm publish --provenance
-          fi
+          npm pack --pack-destination ../
+
+      - name: Validate native package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          binary="platform-pkg/omni-mdx-core.${{ matrix.name }}.node"
+          test -s "$binary"
+
+          node -e "
+            const addon = require('./$binary');
+            if (!addon || Object.keys(addon).length === 0) {
+              throw new Error('Empty native API');
+            }
+            console.log('Native API:', Object.keys(addon));
+          "
+
+      - name: Upload native package
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-package-${{ matrix.name }}
+          path: toaq-oss-omni-mdx-${{ matrix.name }}-*.tgz
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload .node artifact
         uses: actions/upload-artifact@v4
@@ -198,12 +252,86 @@ jobs:
           path: core-parser/pkg/
           retention-days: 1
 
-  publish:
+  validate-native-artifacts:
     needs: [prepare, build-native, build-wasm]
+    if: |
+      needs.prepare.outputs.should_run == 'true' &&
+      needs.prepare.outputs.build_core == 'true' &&
+      needs.build-native.result == 'success' &&
+      needs.build-wasm.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all native packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-package-*
+          path: native-packages/
+          merge-multiple: true
+
+      - name: Verify the four native packages
+        shell: bash
+        env:
+          NATIVE_VERSION: ${{ needs.prepare.outputs.native_version }}
+        run: |
+          set -euo pipefail
+
+          platforms=(
+            darwin-arm64
+            darwin-x64
+            linux-x64-gnu
+            win32-x64-msvc
+          )
+
+          count=$(find native-packages -maxdepth 1 \
+            -name '*.tgz' -type f | wc -l | tr -d ' ')
+
+          test "$count" -eq 4 || {
+            echo "Expected 4 native packages, found $count"
+            exit 1
+          }
+
+          for platform in "${platforms[@]}"; do
+            archive="native-packages/toaq-oss-omni-mdx-${platform}-${NATIVE_VERSION}.tgz"
+
+            test -s "$archive" || {
+              echo "Missing or empty archive: $archive"
+              exit 1
+            }
+
+            manifest=$(tar -xOzf "$archive" package/package.json)
+
+            PACKAGE_JSON="$manifest" \
+            EXPECTED_NAME="@toaq-oss/omni-mdx-${platform}" \
+            EXPECTED_VERSION="$NATIVE_VERSION" \
+            node -e "const pkg = JSON.parse(process.env.PACKAGE_JSON);
+            const name = process.env.EXPECTED_NAME;
+            const version = process.env.EXPECTED_VERSION;
+            if (pkg.name !== name || pkg.version !== version) {
+              throw new Error('Invalid native package manifest');
+            }
+            console.log('Manifest validated:', pkg.name, pkg.version);"
+
+
+            tar -tzf "$archive" |
+              grep -Fx "package/omni-mdx-core.${platform}.node"
+
+            sha256sum "$archive"
+            echo "PASS: ${platform}"
+          done
+
+          echo "Native release gate: PASS (4/4)"
+
+  publish:
+    needs: [prepare, build-native, build-wasm, validate-native-artifacts]
     if: |
       always() && 
       needs.prepare.outputs.should_run == 'true' &&
       needs.build-wasm.result == 'success' &&
+      needs.validate-native-artifacts.result == 'success' &&
+      (
+        (github.event_name == 'push' && github.ref == 'refs/heads/canary') ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      ) &&
       (needs.build-native.result == 'success' || needs.build-native.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
@@ -230,7 +358,7 @@ jobs:
       - name: Finalize version and Publish
         working-directory: packages/mdx-next
         run: |
-          npm --no-git-tag-version version ${{ needs.prepare.outputs.version }} --allow-same-version
+          npm --no-git-tag-version version ${{ needs.prepare.outputs.wrapper_version }} --allow-same-version
           npm install --ignore-scripts
           npm run build
 
@@ -244,153 +372,9 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ needs.prepare.outputs.version }}
+          tag_name: v${{ needs.prepare.outputs.wrapper_version }}
           files: |
             packages/mdx-next/wasm/*.wasm
             packages/mdx-next/native/*.node
           draft: true
           generate_release_notes: true
-
-  repair-darwin-x64:
-    if: >-
-      github.event_name == 'workflow_dispatch' &&
-      inputs.repair_darwin_x64 == true &&
-      (
-        github.ref == 'refs/heads/main' ||
-        github.ref == 'refs/heads/fix/npm-darwin-x64-publication'
-      )
-    runs-on: macos-15-intel
-    permissions:
-      contents: read
-      id-token: write
-
-    steps:
-      - name: Checkout verified historical source
-        uses: actions/checkout@v4
-        with:
-          ref: a1f62d236428d19a73f8bed6187ebd040f76a411
-          persist-credentials: false
-
-      - name: Verify source revision
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "a1f62d236428d19a73f8bed6187ebd040f76a411"
-          test "$(node -p "require('./core-parser/package.json').version")" = "1.1.0"
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-
-      - name: Ensure OIDC-compatible npm
-        run: |
-          npm install --global npm@11
-          npm --version
-
-      - name: Install napi-rs CLI
-        run: npm install -g @napi-rs/cli
-
-      - name: Build Darwin x64
-        working-directory: core-parser
-        run: |
-          napi build --platform --release --features node --target x86_64-apple-darwin --no-js
-
-      - name: Create native subpackage
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          binary="core-parser/omni-mdx-core.darwin-x64.node"
-          test -f "$binary"
-
-          file "$binary"
-          test "$(lipo -archs "$binary")" = "x86_64"
-
-          mkdir -p platform-pkg
-          cp "$binary" platform-pkg/
-
-          cat > platform-pkg/package.json <<'EOF'
-          {
-            "name": "@toaq-oss/omni-mdx-darwin-x64",
-            "version": "1.1.0",
-            "main": "omni-mdx-core.darwin-x64.node",
-            "os": ["darwin"],
-            "cpu": ["x64"],
-            "publishConfig": {
-              "access": "public"
-            },
-            "repository": {
-              "type": "git",
-              "url": "git+https://github.com/TOAQ-oss/omni-mdx-core.git"
-            }
-          }
-          EOF
-
-          cd platform-pkg
-          npm pack --dry-run --json
-
-      - name: Smoke test native addon
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          node - <<'NODE'
-          const addon = require('./platform-pkg/omni-mdx-core.darwin-x64.node');
-
-          if (!addon || Object.keys(addon).length === 0) {
-            throw new Error('Native addon has no exported API');
-          }
-
-          console.log('Darwin x64 native addon loaded successfully');
-          console.log('Exports:', Object.keys(addon));
-          NODE
-
-      - name: Pack verified Darwin x64 package
-        shell: bash
-        working-directory: platform-pkg
-        run: npm pack --pack-destination ../
-
-      - name: Upload verified package
-        uses: actions/upload-artifact@v4
-        with:
-          name: omni-mdx-darwin-x64-1.1.0
-          path: toaq-oss-omni-mdx-darwin-x64-1.1.0.tgz
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Publish missing native package
-        if: >-
-          github.ref == 'refs/heads/main' &&
-          inputs.confirm_repair_publish == true
-        working-directory: platform-pkg
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          URL="https://registry.npmjs.org/@toaq-oss%2fomni-mdx-darwin-x64/1.1.0"
-
-          HTTP_CODE=$(curl --silent --show-error \
-            --output /tmp/omni-version-response.json \
-            --write-out '%{http_code}' \
-            --retry 3 \
-            "$URL")
-
-          case "$HTTP_CODE" in
-            404)
-              echo "Version 1.1.0 absente : publication autorisée."
-              ;;
-            200)
-              echo "Version 1.1.0 déjà publiée : arrêt."
-              exit 1
-              ;;
-            *)
-              echo "Erreur registre npm : HTTP $HTTP_CODE"
-              exit 1
-              ;;
-          esac
-
-          npm publish --access public --provenance
