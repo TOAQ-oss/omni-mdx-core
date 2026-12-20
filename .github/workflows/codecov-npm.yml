@@ -32,7 +32,7 @@ jobs:
 
       - name: Build WASM
         working-directory: core-parser
-        run: wasm-pack build --target web --features wasm
+        run: wasm-pack build --target web -- --features wasm
 
       - name: Prepare WASM for Next.js
         run: |
